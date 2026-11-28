@@ -7,16 +7,16 @@
       "source_url": "https://anime-kitsu.strem.fun/manifest.json"
     },
     {
-      "addon_key": "animetosho_torrents",
-      "name": "AnimeTosho",
-      "addon_type": "torrent",
-      "source_url": "https://feed.animetosho.org/json"
-    },
-    {
       "addon_key": "nyaa_torrents",
       "name": "Nyaa.si",
       "addon_type": "torrent",
       "source_url": "https://nyaa.si/?page=rss&c=1_2"
+    },
+    {
+      "addon_key": "animetosho_torrents",
+      "name": "AnimeTosho",
+      "addon_type": "torrent",
+      "source_url": "https://feed.animetosho.org/json"
     },
     {
       "addon_key": "apibay_torrents",
