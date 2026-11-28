@@ -5,6 +5,12 @@
       "name": "Anime Kitsu",
       "addon_type": "stremio",
       "source_url": "https://anime-kitsu.strem.fun/manifest.json"
+    },
+    {
+      "addon_key": "animetosho_torrents",
+      "name": "AnimeTosho (Torrents)",
+      "addon_type": "torrent",
+      "source_url": "https://feed.animetosho.org/json"
     }
   ]
 }
