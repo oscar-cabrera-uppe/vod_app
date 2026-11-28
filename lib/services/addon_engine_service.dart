@@ -1,16 +1,38 @@
 import 'dart:convert';
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/supabase_config.dart';
 import '../models/addon_manifest.dart';
 import '../models/episode.dart';
 import '../models/media_item.dart';
 import '../models/stream_source.dart';
 
+typedef DataMap = Map<String, dynamic>;
+
 class AddonEngineService {
+  static const String _torrServerPrefKey = 'torrserver_url';
+  static const String defaultTorrServerUrl = 'http://127.0.0.1:8090';
+
   final _client = SupabaseConfig.client;
 
-  // obtiene los addons guardados del usuario
+  // obtiene la url configurada de torrserver
+  Future<String> getTorrServerUrl() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_torrServerPrefKey) ?? defaultTorrServerUrl;
+  }
+
+  // guarda la url de torrserver
+  Future<void> setTorrServerUrl(String url) async {
+    final prefs = await SharedPreferences.getInstance();
+    final trimmed = url.trim();
+    await prefs.setString(
+      _torrServerPrefKey,
+      trimmed.isEmpty ? defaultTorrServerUrl : trimmed,
+    );
+  }
+
+  // lista los addons guardados del usuario
   Future<List<AddonManifest>> getUserAddons() async {
     final response = await _client
         .from('user_addons')
@@ -18,11 +40,11 @@ class AddonEngineService {
         .order('created_at', ascending: false);
 
     return (response as List)
-        .map((row) => AddonManifest.fromDbJson(row as Map<String, dynamic>))
+        .map((row) => AddonManifest.fromDbJson(DataMap.from(row as Map)))
         .toList();
   }
 
-  // convierte enlaces normales de github a enlaces raw directos
+  // convierte enlaces blob de github a formato raw
   String _normalizeGitHubUrl(String url) {
     final trimmed = url.trim();
     if (trimmed.contains('github.com') && trimmed.contains('/blob/')) {
@@ -33,7 +55,7 @@ class AddonEngineService {
     return trimmed;
   }
 
-  // importa un lote (batch.json) o un manifiesto individual desde una url
+  // importa un lote batch.json o un manifiesto individual
   Future<int> importFromUrl(String inputUrl) async {
     final userId = _client.auth.currentUser?.id;
     if (userId == null) throw Exception('Sesión no iniciada');
@@ -42,41 +64,44 @@ class AddonEngineService {
     final response = await http.get(Uri.parse(rawUrl));
 
     if (response.statusCode != 200) {
-      throw Exception('Error HTTP ${response.statusCode} al descargar la fuente');
+      throw Exception(
+        'Error HTTP ${response.statusCode} al descargar la fuente',
+      );
     }
 
     final decoded = jsonDecode(response.body);
     final List<AddonManifest> parsedAddons = [];
 
     if (decoded is List) {
-      // formato batch como arreglo directo
       for (final item in decoded) {
-        if (item is Map<String, dynamic>) {
-          parsedAddons.add(await _parseAddonEntry(item, batchUrl: rawUrl));
+        if (item is Map) {
+          parsedAddons.add(
+            await _parseAddonEntry(DataMap.from(item), batchUrl: rawUrl),
+          );
         }
       }
-    } else if (decoded is Map<String, dynamic>) {
-      if (decoded.containsKey('addons') && decoded['addons'] is List) {
-        // formato batch con clave raiz "addons"
-        for (final item in decoded['addons']) {
-          if (item is Map<String, dynamic>) {
-            parsedAddons.add(await _parseAddonEntry(item, batchUrl: rawUrl));
+    } else if (decoded is Map) {
+      final map = DataMap.from(decoded);
+      if (map.containsKey('addons') && map['addons'] is List) {
+        for (final item in map['addons']) {
+          if (item is Map) {
+            parsedAddons.add(
+              await _parseAddonEntry(DataMap.from(item), batchUrl: rawUrl),
+            );
           }
         }
-      } else if (decoded.containsKey('id') && decoded.containsKey('resources')) {
-        // formato manifiesto individual estilo stremio
+      } else if (map.containsKey('id') && map.containsKey('resources')) {
         parsedAddons.add(
           AddonManifest(
-            addonKey: decoded['id'].toString(),
-            name: decoded['name']?.toString() ?? 'Addon Stremio',
+            addonKey: map['id'].toString(),
+            name: map['name']?.toString() ?? 'Addon Stremio',
             sourceUrl: rawUrl,
             addonType: 'stremio',
-            config: decoded,
+            config: map,
           ),
         );
-      } else if (decoded.containsKey('addon_key')) {
-        // formato scraper individual
-        parsedAddons.add(await _parseAddonEntry(decoded));
+      } else if (map.containsKey('addon_key')) {
+        parsedAddons.add(await _parseAddonEntry(map));
       }
     }
 
@@ -84,7 +109,6 @@ class AddonEngineService {
       throw Exception('No se encontraron addons válidos en el JSON.');
     }
 
-    // guarda o actualiza los addons en supabase
     for (final addon in parsedAddons) {
       await _client
           .from('user_addons')
@@ -94,21 +118,26 @@ class AddonEngineService {
     return parsedAddons.length;
   }
 
-  // procesa cada elemento dentro de un batch.json
+  // construye el modelo de addon desde una entrada del lote
   Future<AddonManifest> _parseAddonEntry(
-    Map<String, dynamic> entry, {
+    DataMap entry, {
     String? batchUrl,
   }) async {
     final type = entry['addon_type']?.toString() ?? 'stremio';
-    final sourceUrl = _normalizeGitHubUrl(entry['source_url']?.toString() ?? '');
-    Map<String, dynamic> config =
-        Map<String, dynamic>.from(entry['config'] ?? {});
+    final sourceUrl = _normalizeGitHubUrl(
+      entry['source_url']?.toString() ?? '',
+    );
+    DataMap config = entry['config'] is Map
+        ? DataMap.from(entry['config'] as Map)
+        : {};
 
-    // si es stremio y no trae el manifiesto embebido, lo descarga
     if (type == 'stremio' && config.isEmpty && sourceUrl.isNotEmpty) {
       final manifestRes = await http.get(Uri.parse(sourceUrl));
       if (manifestRes.statusCode == 200) {
-        config = jsonDecode(manifestRes.body) as Map<String, dynamic>;
+        final decodedManifest = jsonDecode(manifestRes.body);
+        if (decodedManifest is Map) {
+          config = DataMap.from(decodedManifest);
+        }
       }
     }
 
@@ -130,7 +159,7 @@ class AddonEngineService {
     );
   }
 
-  // activa o desactiva un addon en supabase
+  // activa o desactiva un addon
   Future<void> toggleAddon(String id, bool isActive) async {
     await _client
         .from('user_addons')
@@ -138,12 +167,12 @@ class AddonEngineService {
         .eq('id', id);
   }
 
-  // elimina un addon de supabase
+  // elimina un addon
   Future<void> deleteAddon(String id) async {
     await _client.from('user_addons').delete().eq('id', id);
   }
 
-  // consulta catalogo o busqueda en todos los addons activos
+  // obtiene el catalogo combinado de los addons activos
   Future<List<MediaItem>> fetchCatalog({String? query}) async {
     final addons = await getUserAddons();
     final activeAddons = addons.where((a) => a.isActive).toList();
@@ -162,15 +191,16 @@ class AddonEngineService {
     try {
       if (addon.addonType == 'stremio') {
         return await _queryStremioCatalog(addon, query: query);
-      } else {
+      } else if (addon.addonType == 'scraper') {
         return await _queryHtmlScraper(addon, query: query);
       }
+      return [];
     } catch (_) {
       return [];
     }
   }
 
-  // normaliza catalogo o busqueda de protocolo stremio
+  // consulta catalogo o busqueda en un addon stremio
   Future<List<MediaItem>> _queryStremioCatalog(
     AddonManifest addon, {
     String? query,
@@ -179,7 +209,7 @@ class AddonEngineService {
     final catalogs = (addon.config['catalogs'] as List?) ?? [];
     if (catalogs.isEmpty) return [];
 
-    final firstCatalog = catalogs.first as Map<String, dynamic>;
+    final firstCatalog = DataMap.from(catalogs.first as Map);
     final type = firstCatalog['type'] ?? 'series';
     final catalogId = firstCatalog['id'] ?? 'top';
 
@@ -190,11 +220,11 @@ class AddonEngineService {
     final res = await http.get(Uri.parse(endpoint));
     if (res.statusCode != 200) return [];
 
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final data = DataMap.from(jsonDecode(res.body) as Map);
     final metas = (data['metas'] as List?) ?? [];
 
-    return metas.map((m) {
-      final meta = m as Map<String, dynamic>;
+    return metas.where((m) => m is Map).map((m) {
+      final meta = DataMap.from(m as Map);
       return MediaItem(
         id: meta['id']?.toString() ?? '',
         addonKey: addon.addonKey,
@@ -206,7 +236,7 @@ class AddonEngineService {
     }).toList();
   }
 
-  // normaliza catalogo o busqueda desde html publico usando selectores css
+  // consulta catalogo mediante selectores css en paginas html
   Future<List<MediaItem>> _queryHtmlScraper(
     AddonManifest addon, {
     String? query,
@@ -219,7 +249,9 @@ class AddonEngineService {
 
     if (rawTarget.isEmpty) return [];
 
-    final headers = Map<String, String>.from(cfg['headers'] ?? {});
+    final headers = cfg['headers'] is Map
+        ? Map<String, String>.from(cfg['headers'] as Map)
+        : <String, String>{};
     final res = await http.get(Uri.parse(rawTarget), headers: headers);
     if (res.statusCode != 200) return [];
 
@@ -237,7 +269,8 @@ class AddonEngineService {
           ? href
           : Uri.parse(addon.sourceUrl).resolve(href).toString();
 
-      final imgSrc = imgEl?.attributes['src'] ?? imgEl?.attributes['data-src'] ?? '';
+      final imgSrc =
+          imgEl?.attributes['src'] ?? imgEl?.attributes['data-src'] ?? '';
       final fullImg = imgSrc.isEmpty || imgSrc.startsWith('http')
           ? imgSrc
           : Uri.parse(addon.sourceUrl).resolve(imgSrc).toString();
@@ -259,7 +292,7 @@ class AddonEngineService {
     return items;
   }
 
-  // obtiene episodios de una serie/anime
+  // obtiene la lista de episodios de una serie o pelicula
   Future<List<Episode>> getEpisodes(MediaItem item) async {
     final addons = await getUserAddons();
     final addon = addons.firstWhere(
@@ -269,15 +302,33 @@ class AddonEngineService {
 
     if (addon.addonType == 'stremio') {
       final baseUrl = addon.sourceUrl.replaceFirst('/manifest.json', '');
-      final url = '$baseUrl/meta/${item.mediaType}/${Uri.encodeComponent(item.id)}.json';
+      final url =
+          '$baseUrl/meta/${item.mediaType}/${Uri.encodeFull(item.id)}.json';
       final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) return [];
+      if (res.statusCode != 200) {
+        throw Exception('Error HTTP ${res.statusCode} al obtener episodios');
+      }
 
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
-      final videos = (data['meta']?['videos'] as List?) ?? [];
+      final data = DataMap.from(jsonDecode(res.body) as Map);
+      final meta = data['meta'] is Map
+          ? DataMap.from(data['meta'] as Map)
+          : null;
+      final videos = (meta?['videos'] as List?) ?? [];
+
+      if (videos.isEmpty && meta != null) {
+        return [
+          Episode(
+            id: item.id,
+            season: 1,
+            number: 1,
+            title: meta['name']?.toString() ?? item.title,
+            thumbnailUrl: meta['poster']?.toString() ?? item.posterUrl,
+          ),
+        ];
+      }
 
       return videos.asMap().entries.map((entry) {
-        final v = entry.value as Map<String, dynamic>;
+        final v = DataMap.from(entry.value as Map);
         return Episode(
           id: v['id']?.toString() ?? '${item.id}:${entry.key + 1}',
           season: (v['season'] as num?)?.toInt() ?? 1,
@@ -288,7 +339,9 @@ class AddonEngineService {
       }).toList();
     } else {
       final cfg = addon.config;
-      final headers = Map<String, String>.from(cfg['headers'] ?? {});
+      final headers = cfg['headers'] is Map
+          ? Map<String, String>.from(cfg['headers'] as Map)
+          : <String, String>{};
       final res = await http.get(Uri.parse(item.id), headers: headers);
       if (res.statusCode != 200) return [];
 
@@ -314,63 +367,309 @@ class AddonEngineService {
     }
   }
 
-  // extrae los enlaces reproducibles (.m3u8 / .mp4) y cabeceras http
+  // busca enlaces en el addon origen y en las fuentes torrent o stremio activas
   Future<List<StreamSource>> getStreams(MediaItem item, Episode episode) async {
     final addons = await getUserAddons();
-    final addon = addons.firstWhere(
-      (a) => a.addonKey == item.addonKey,
-      orElse: () => throw Exception('Addon no encontrado'),
+    final activeAddons = addons.where((a) => a.isActive).toList();
+
+    final candidates = activeAddons
+        .where(
+          (a) =>
+              a.addonKey == item.addonKey ||
+              a.addonType == 'torrent' ||
+              a.addonType == 'stremio',
+        )
+        .toList();
+
+    final results = await Future.wait(
+      candidates.map((addon) => _fetchAddonStreams(addon, item, episode)),
     );
 
-    if (addon.addonType == 'stremio') {
-      final baseUrl = addon.sourceUrl.replaceFirst('/manifest.json', '');
-      final url =
-          '$baseUrl/stream/${item.mediaType}/${Uri.encodeComponent(episode.id)}.json';
-      final res = await http.get(Uri.parse(url));
+    return results.expand((list) => list).toList();
+  }
+
+  Future<List<StreamSource>> _fetchAddonStreams(
+    AddonManifest addon,
+    MediaItem item,
+    Episode episode,
+  ) async {
+    try {
+      if (addon.addonType == 'stremio') {
+        return await _getStremioStreams(addon, item, episode);
+      } else if (addon.addonType == 'torrent') {
+        final url = addon.sourceUrl.toLowerCase();
+        if (url.contains('nyaa.si')) {
+          return await _getNyaaStreams(addon, item, episode);
+        } else if (url.contains('apibay.org')) {
+          return await _getApiBayStreams(addon, item, episode);
+        }
+        return await _getAnimeToshoStreams(addon, item, episode);
+      } else if (addon.addonType == 'scraper' &&
+          addon.addonKey == item.addonKey) {
+        return await _getScraperStreams(addon, episode);
+      }
+      return [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  // obtiene streams http o infohash desde un addon stremio
+  Future<List<StreamSource>> _getStremioStreams(
+    AddonManifest addon,
+    MediaItem item,
+    Episode episode,
+  ) async {
+    final baseUrl = addon.sourceUrl.replaceFirst('/manifest.json', '');
+    final url =
+        '$baseUrl/stream/${item.mediaType}/${Uri.encodeFull(episode.id)}.json';
+    final res = await http.get(Uri.parse(url));
+    if (res.statusCode != 200) return [];
+
+    final data = DataMap.from(jsonDecode(res.body) as Map);
+    final streams = (data['streams'] as List?) ?? [];
+
+    return streams
+        .where((s) => s is Map && (s['url'] != null || s['infoHash'] != null))
+        .map((s) {
+          final st = DataMap.from(s as Map);
+          final behaviorHints = st['behaviorHints'] is Map
+              ? DataMap.from(st['behaviorHints'] as Map)
+              : null;
+          final proxyHeaders = behaviorHints?['proxyHeaders'] is Map
+              ? DataMap.from(behaviorHints!['proxyHeaders'] as Map)
+              : null;
+          final rawHeaders = proxyHeaders?['request'] is Map
+              ? DataMap.from(proxyHeaders!['request'] as Map)
+              : null;
+
+          final headers = rawHeaders != null
+              ? rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()))
+              : <String, String>{};
+
+          return StreamSource(
+            name: st['name']?.toString() ?? addon.name,
+            quality: st['title']?.toString() ?? 'Stream',
+            url: st['url']?.toString() ?? '',
+            infoHash: st['infoHash']?.toString(),
+            fileIdx: (st['fileIdx'] as num?)?.toInt() ?? 0,
+            headers: headers,
+          );
+        })
+        .toList();
+  }
+
+  // consulta la api json publica de animetosho con respaldo de busqueda
+  Future<List<StreamSource>> _getAnimeToshoStreams(
+    AddonManifest addon,
+    MediaItem item,
+    Episode episode,
+  ) async {
+    final baseApi = addon.sourceUrl.isNotEmpty
+        ? addon.sourceUrl
+        : 'https://feed.animetosho.org/json';
+    final epNumber = episode.number.toString().padLeft(2, '0');
+    final headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      'Accept': 'application/json',
+    };
+
+    Future<List<DataMap>> fetchQuery(String q) async {
+      final uri = Uri.parse('$baseApi?q=${Uri.encodeComponent(q)}');
+      final res = await http.get(uri, headers: headers);
       if (res.statusCode != 200) return [];
-
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
-      final streams = (data['streams'] as List?) ?? [];
-
-      return streams
-          .where((s) => (s as Map<String, dynamic>)['url'] != null)
-          .map((s) {
-        final st = s as Map<String, dynamic>;
-        final rawHeaders =
-            st['behaviorHints']?['proxyHeaders']?['request'] as Map?;
-        final headers = rawHeaders != null
-            ? rawHeaders.map((k, v) => MapEntry(k.toString(), v.toString()))
-            : <String, String>{};
-
-        return StreamSource(
-          name: st['name']?.toString() ?? addon.name,
-          quality: st['title']?.toString() ?? 'Stream',
-          url: st['url'].toString(),
-          headers: headers,
-        );
-      }).toList();
-    } else {
-      final cfg = addon.config;
-      final headers = Map<String, String>.from(cfg['headers'] ?? {});
-      final res = await http.get(Uri.parse(episode.id), headers: headers);
-      if (res.statusCode != 200) return [];
-
-      final pattern = cfg['video_regex']?.toString() ??
-          r'''(https?://[^\s"'<>]+\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?)''';
-      final regex = RegExp(pattern);
-      final matches = regex.allMatches(res.body);
-
-      final urls = matches.map((m) => m.group(1) ?? m.group(0)!).toSet();
-      return urls
-          .map(
-            (videoUrl) => StreamSource(
-              name: addon.name,
-              quality: videoUrl.contains('.m3u8') ? 'HLS' : 'MP4',
-              url: videoUrl,
-              headers: headers,
-            ),
-          )
+      final decoded = jsonDecode(res.body);
+      if (decoded is! List) return [];
+      return decoded
+          .where((e) => e is Map)
+          .map((e) => DataMap.from(e as Map))
           .toList();
     }
+
+    var results = await fetchQuery('${item.title} $epNumber');
+    if (results.isEmpty) {
+      results = await fetchQuery(item.title);
+    }
+
+    final torrents = results.where((t) {
+      final magnet = t['magnet_uri']?.toString() ?? '';
+      final hash = t['info_hash']?.toString() ?? '';
+      return magnet.isNotEmpty || hash.isNotEmpty;
+    }).toList();
+
+    torrents.sort((a, b) {
+      final seedA = (a['seeders'] as num?)?.toInt() ?? 0;
+      final seedB = (b['seeders'] as num?)?.toInt() ?? 0;
+      return seedB.compareTo(seedA);
+    });
+
+    return torrents.take(12).map((t) {
+      final title = t['title']?.toString() ?? 'Torrent';
+      final seeders = (t['seeders'] as num?)?.toInt() ?? 0;
+      final bytes = (t['total_size'] as num?)?.toInt() ?? 0;
+      final sizeGb = bytes > 0
+          ? '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB'
+          : '';
+
+      return StreamSource(
+        name:
+            '${addon.name} ($seeders seeders${sizeGb.isNotEmpty ? ' • $sizeGb' : ''})',
+        quality: title,
+        url: t['magnet_uri']?.toString() ?? '',
+        infoHash: t['info_hash']?.toString(),
+      );
+    }).toList();
+  }
+
+  // consulta el feed rss publico de nyaa.si
+  Future<List<StreamSource>> _getNyaaStreams(
+    AddonManifest addon,
+    MediaItem item,
+    Episode episode,
+  ) async {
+    final epNumber = episode.number.toString().padLeft(2, '0');
+    final baseApi = addon.sourceUrl.isNotEmpty
+        ? addon.sourceUrl
+        : 'https://nyaa.si/?page=rss&c=1_2';
+    final separator = baseApi.contains('?') ? '&' : '?';
+
+    Future<List<DataMap>> fetchRss(String q) async {
+      final res = await http.get(
+        Uri.parse('$baseApi${separator}q=${Uri.encodeComponent(q)}'),
+        headers: {'User-Agent': 'Mozilla/5.0'},
+      );
+      if (res.statusCode != 200) return [];
+
+      final doc = html_parser.parse(res.body);
+      final items = doc.querySelectorAll('item');
+      final List<DataMap> list = [];
+
+      String childText(dynamic el, String tag) {
+        for (final child in el.children) {
+          final name = child.localName?.toString().toLowerCase() ?? '';
+          if (name == tag || name.endsWith(':$tag')) {
+            return child.text.trim();
+          }
+        }
+        return '';
+      }
+
+      for (final node in items) {
+        final hash = childText(node, 'nyaa:infohash');
+        if (hash.isEmpty) continue;
+        list.add({
+          'title': childText(node, 'title'),
+          'hash': hash,
+          'seeders': int.tryParse(childText(node, 'nyaa:seeders')) ?? 0,
+          'size': childText(node, 'nyaa:size'),
+        });
+      }
+      return list;
+    }
+
+    var parsed = await fetchRss('${item.title} $epNumber');
+    if (parsed.isEmpty) {
+      parsed = await fetchRss(item.title);
+    }
+
+    parsed.sort((a, b) => (b['seeders'] as int).compareTo(a['seeders'] as int));
+
+    return parsed.take(10).map((t) {
+      final size = t['size'].toString();
+      return StreamSource(
+        name:
+            '${addon.name} (${t['seeders']} seeders${size.isNotEmpty ? ' • $size' : ''})',
+        quality: t['title'].toString(),
+        infoHash: t['hash'].toString(),
+      );
+    }).toList();
+  }
+
+  // consulta la api json publica de apibay
+  Future<List<StreamSource>> _getApiBayStreams(
+    AddonManifest addon,
+    MediaItem item,
+    Episode episode,
+  ) async {
+    final epNumber = episode.number.toString().padLeft(2, '0');
+    final baseApi = addon.sourceUrl.isNotEmpty
+        ? addon.sourceUrl
+        : 'https://apibay.org/q.php';
+
+    Future<List<DataMap>> fetchQuery(String q) async {
+      final res = await http.get(
+        Uri.parse('$baseApi?q=${Uri.encodeComponent(q)}'),
+        headers: {'User-Agent': 'Mozilla/5.0'},
+      );
+      if (res.statusCode != 200) return [];
+      final decoded = jsonDecode(res.body);
+      if (decoded is! List) return [];
+      return decoded
+          .where((e) => e is Map)
+          .map((e) => DataMap.from(e as Map))
+          .toList();
+    }
+
+    var results = await fetchQuery('${item.title} $epNumber');
+    if (results.isEmpty) {
+      results = await fetchQuery(item.title);
+    }
+
+    final torrents = results.where((t) {
+      final hash = t['info_hash']?.toString() ?? '';
+      return hash.isNotEmpty &&
+          hash != '0000000000000000000000000000000000000000';
+    }).toList();
+
+    torrents.sort((a, b) {
+      final seedA = int.tryParse(a['seeders']?.toString() ?? '0') ?? 0;
+      final seedB = int.tryParse(b['seeders']?.toString() ?? '0') ?? 0;
+      return seedB.compareTo(seedA);
+    });
+
+    return torrents.take(10).map((t) {
+      final seeders = int.tryParse(t['seeders']?.toString() ?? '0') ?? 0;
+      final bytes = int.tryParse(t['size']?.toString() ?? '0') ?? 0;
+      final sizeGb = bytes > 0
+          ? '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB'
+          : '';
+
+      return StreamSource(
+        name:
+            '${addon.name} ($seeders seeders${sizeGb.isNotEmpty ? ' • $sizeGb' : ''})',
+        quality: t['name']?.toString() ?? 'Torrent',
+        infoHash: t['info_hash']?.toString(),
+      );
+    }).toList();
+  }
+
+  // extrae enlaces directos m3u8 o mp4 desde paginas html
+  Future<List<StreamSource>> _getScraperStreams(
+    AddonManifest addon,
+    Episode episode,
+  ) async {
+    final cfg = addon.config;
+    final headers = cfg['headers'] is Map
+        ? Map<String, String>.from(cfg['headers'] as Map)
+        : <String, String>{};
+    final res = await http.get(Uri.parse(episode.id), headers: headers);
+    if (res.statusCode != 200) return [];
+
+    final pattern = cfg['video_regex']?.toString() ??
+        r'''(https?://[^\s"'<>]+\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?)''';
+    final regex = RegExp(pattern);
+    final matches = regex.allMatches(res.body);
+
+    final urls = matches.map((m) => m.group(1) ?? m.group(0)!).toSet();
+    return urls
+        .map(
+          (videoUrl) => StreamSource(
+            name: addon.name,
+            quality: videoUrl.contains('.m3u8') ? 'HLS' : 'MP4',
+            url: videoUrl,
+            headers: headers,
+          ),
+        )
+        .toList();
   }
 }

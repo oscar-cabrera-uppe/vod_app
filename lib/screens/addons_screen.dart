@@ -12,6 +12,7 @@ class AddonsScreen extends StatefulWidget {
 class _AddonsScreenState extends State<AddonsScreen> {
   final AddonEngineService _engine = AddonEngineService();
   final TextEditingController _urlController = TextEditingController();
+  final TextEditingController _torrServerController = TextEditingController();
 
   List<AddonManifest> _addons = [];
   bool _isLoading = true;
@@ -20,29 +21,41 @@ class _AddonsScreenState extends State<AddonsScreen> {
   @override
   void initState() {
     super.initState();
-    _loadAddons();
+    _loadData();
   }
 
   @override
   void dispose() {
     _urlController.dispose();
+    _torrServerController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadAddons() async {
+  Future<void> _loadData() async {
     setState(() => _isLoading = true);
     try {
-      final list = await _engine.getUserAddons();
+      final results = await Future.wait([
+        _engine.getUserAddons(),
+        _engine.getTorrServerUrl(),
+      ]);
       if (mounted) {
-        setState(() => _addons = list);
+        setState(() {
+          _addons = results[0] as List<AddonManifest>;
+          _torrServerController.text = results[1] as String;
+        });
       }
     } catch (e) {
-      _showMessage('Error al cargar addons: $e');
+      _showMessage('Error al cargar configuración: $e');
     } finally {
       if (mounted) {
         setState(() => _isLoading = false);
       }
     }
+  }
+
+  Future<void> _saveTorrServer() async {
+    await _engine.setTorrServerUrl(_torrServerController.text);
+    _showMessage('URL de TorrServer guardada.');
   }
 
   Future<void> _importBatchOrManifest() async {
@@ -54,7 +67,7 @@ class _AddonsScreenState extends State<AddonsScreen> {
       final count = await _engine.importFromUrl(url);
       _urlController.clear();
       _showMessage('Se importaron $count fuente(s) correctamente.');
-      await _loadAddons();
+      await _loadData();
     } catch (e) {
       _showMessage('Error al importar: $e');
     } finally {
@@ -75,13 +88,34 @@ class _AddonsScreenState extends State<AddonsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Fuentes y Addons'),
+        title: const Text('Fuentes y Torrents'),
       ),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _torrServerController,
+                    decoration: const InputDecoration(
+                      labelText: 'Servidor TorrServer (para torrents)',
+                      hintText: 'http://127.0.0.1:8090',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: _saveTorrServer,
+                  icon: const Icon(Icons.save),
+                  tooltip: 'Guardar TorrServer',
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
             TextField(
               controller: _urlController,
               decoration: const InputDecoration(
@@ -90,7 +124,7 @@ class _AddonsScreenState extends State<AddonsScreen> {
                 border: OutlineInputBorder(),
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             FilledButton.icon(
               onPressed: _isImporting ? null : _importBatchOrManifest,
               icon: _isImporting
@@ -102,7 +136,7 @@ class _AddonsScreenState extends State<AddonsScreen> {
                   : const Icon(Icons.download),
               label: const Text('Importar lote o manifiesto'),
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 16),
             Expanded(
               child: _isLoading
                   ? const Center(child: CircularProgressIndicator())
@@ -134,7 +168,7 @@ class _AddonsScreenState extends State<AddonsScreen> {
                                       onChanged: (value) async {
                                         if (addon.id == null) return;
                                         await _engine.toggleAddon(addon.id!, value);
-                                        await _loadAddons();
+                                        await _loadData();
                                       },
                                     ),
                                     IconButton(
@@ -142,7 +176,7 @@ class _AddonsScreenState extends State<AddonsScreen> {
                                       onPressed: () async {
                                         if (addon.id == null) return;
                                         await _engine.deleteAddon(addon.id!);
-                                        await _loadAddons();
+                                        await _loadData();
                                       },
                                     ),
                                   ],
