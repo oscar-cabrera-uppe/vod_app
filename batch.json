@@ -8,9 +8,27 @@
     },
     {
       "addon_key": "animetosho_torrents",
-      "name": "AnimeTosho (Torrents)",
+      "name": "AnimeTosho",
       "addon_type": "torrent",
       "source_url": "https://feed.animetosho.org/json"
+    },
+    {
+      "addon_key": "nyaa_torrents",
+      "name": "Nyaa.si",
+      "addon_type": "torrent",
+      "source_url": "https://nyaa.si/?page=rss&c=1_2"
+    },
+    {
+      "addon_key": "apibay_torrents",
+      "name": "APIBay",
+      "addon_type": "torrent",
+      "source_url": "https://apibay.org/q.php"
+    },
+    {
+      "addon_key": "torrentio_stremio",
+      "name": "Torrentio",
+      "addon_type": "stremio",
+      "source_url": "https://torrentio.strem.fun/manifest.json"
     }
   ]
 }
