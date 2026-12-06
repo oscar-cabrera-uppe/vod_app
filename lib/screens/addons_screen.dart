@@ -1,6 +1,8 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import '../models/addon_manifest.dart';
 import '../services/addon_engine_service.dart';
+import '../services/settings_service.dart';
+import '../widgets/app_scaffold.dart';
 
 class AddonsScreen extends StatefulWidget {
   const AddonsScreen({super.key});
@@ -38,6 +40,7 @@ class _AddonsScreenState extends State<AddonsScreen> {
         _engine.getUserAddons(),
         _engine.getTorrServerUrl(),
       ]);
+
       if (mounted) {
         setState(() {
           _addons = results[0] as List<AddonManifest>;
@@ -45,150 +48,234 @@ class _AddonsScreenState extends State<AddonsScreen> {
         });
       }
     } catch (e) {
-      _showMessage('Error al cargar configuración: $e');
-    } finally {
       if (mounted) {
-        setState(() => _isLoading = false);
+        _showMessage(e.toString().replaceFirst('Exception: ', ''));
       }
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
   Future<void> _saveTorrServer() async {
+    SettingsService.lightHaptic();
     await _engine.setTorrServerUrl(_torrServerController.text);
-    _showMessage('URL de TorrServer guardada.');
+    if (mounted) {
+      FocusScope.of(context).unfocus();
+      _showMessage('Dirección de TorrServer guardada');
+    }
   }
 
   Future<void> _importBatchOrManifest() async {
+    SettingsService.lightHaptic();
     final url = _urlController.text.trim();
-    if (url.isEmpty) return;
+    if (url.isEmpty) {
+      _showMessage('Ingresa una URL válida de GitHub o manifiesto JSON');
+      return;
+    }
 
     setState(() => _isImporting = true);
     try {
       final count = await _engine.importFromUrl(url);
       _urlController.clear();
-      _showMessage('Se importaron $count fuente(s) correctamente.');
+      if (mounted) {
+        FocusScope.of(context).unfocus();
+        _showMessage('Se importaron $count fuente(s) correctamente');
+      }
       await _loadData();
     } catch (e) {
-      _showMessage('Error al importar: $e');
-    } finally {
       if (mounted) {
-        setState(() => _isImporting = false);
+        _showMessage(e.toString().replaceFirst('Exception: ', ''));
       }
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
     }
   }
 
+  Future<void> _toggleAddon(AddonManifest addon, bool value) async {
+    if (addon.id == null) return;
+    SettingsService.lightHaptic();
+    await _engine.toggleAddon(addon.id!, value);
+    await _loadData();
+  }
+
+  Future<void> _deleteAddon(AddonManifest addon) async {
+    if (addon.id == null) return;
+    SettingsService.lightHaptic();
+    await _engine.deleteAddon(addon.id!);
+    if (mounted) {
+      _showMessage('${addon.name} eliminado');
+    }
+    await _loadData();
+  }
+
   void _showMessage(String text) {
-    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(text)),
     );
   }
 
+  IconData _iconForType(String type) {
+    switch (type) {
+      case 'torrent':
+        return Icons.downloading_rounded;
+      case 'scraper':
+        return Icons.language_rounded;
+      default:
+        return Icons.extension_outlined;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    final accent = Theme.of(context).colorScheme.primary;
+
+    return AppBackgroundScaffold(
       appBar: AppBar(
         title: const Text('Fuentes y Torrents'),
       ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
               children: [
-                Expanded(
-                  child: TextField(
-                    controller: _torrServerController,
-                    decoration: const InputDecoration(
-                      labelText: 'Servidor TorrServer (para torrents)',
-                      hintText: 'http://127.0.0.1:8090',
-                      border: OutlineInputBorder(),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Servidor TorrServer (para torrents)',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _torrServerController,
+                                decoration: const InputDecoration(
+                                  hintText: 'http://192.168.1.73:8090',
+                                  prefixIcon: Icon(Icons.dns_outlined),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            IconButton.filled(
+                              onPressed: _saveTorrServer,
+                              icon: const Icon(Icons.save_outlined),
+                              tooltip: 'Guardar servidor',
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                IconButton.filled(
-                  onPressed: _saveTorrServer,
-                  icon: const Icon(Icons.save),
-                  tooltip: 'Guardar TorrServer',
+                const SizedBox(height: 14),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Importar lote (batch.json) o manifiesto',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _urlController,
+                          decoration: const InputDecoration(
+                            hintText: 'https://raw.githubusercontent.com/...',
+                            prefixIcon: Icon(Icons.link),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        FilledButton.icon(
+                          onPressed:
+                              _isImporting ? null : _importBatchOrManifest,
+                          icon: _isImporting
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.cloud_download_outlined),
+                          label: Text(
+                            _isImporting
+                                ? 'Importando...'
+                                : 'Importar lote o manifiesto',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
+                const SizedBox(height: 22),
+                Text(
+                  'Fuentes instaladas (${_addons.length})',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+                const SizedBox(height: 10),
+                if (_addons.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 32),
+                    child: Center(
+                      child: Text(
+                        'Aún no tienes fuentes configuradas.',
+                        style: TextStyle(color: Colors.grey),
+                      ),
+                    ),
+                  )
+                else
+                  ..._addons.map((addon) {
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        leading: CircleAvatar(
+                          backgroundColor: accent.withValues(alpha: 0.18),
+                          child: Icon(
+                            _iconForType(addon.addonType),
+                            color: accent,
+                          ),
+                        ),
+                        title: Text(
+                          addon.name,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          '${addon.addonType.toUpperCase()} • ${addon.sourceUrl}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Switch(
+                              value: addon.isActive,
+                              onChanged: (val) => _toggleAddon(addon, val),
+                            ),
+                            IconButton(
+                              icon: const Icon(
+                                Icons.delete_outline,
+                                color: Colors.redAccent,
+                              ),
+                              onPressed: () => _deleteAddon(addon),
+                              tooltip: 'Eliminar fuente',
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
               ],
             ),
-            const SizedBox(height: 14),
-            TextField(
-              controller: _urlController,
-              decoration: const InputDecoration(
-                labelText: 'URL de batch.json (GitHub) o manifest.json',
-                hintText: 'https://raw.githubusercontent.com/.../batch.json',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 10),
-            FilledButton.icon(
-              onPressed: _isImporting ? null : _importBatchOrManifest,
-              icon: _isImporting
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.download),
-              label: const Text('Importar lote o manifiesto'),
-            ),
-            const SizedBox(height: 16),
-            Expanded(
-              child: _isLoading
-                  ? const Center(child: CircularProgressIndicator())
-                  : _addons.isEmpty
-                      ? const Center(
-                          child: Text(
-                            'No tienes addons configurados todavía.',
-                            style: TextStyle(color: Colors.grey),
-                          ),
-                        )
-                      : ListView.separated(
-                          itemCount: _addons.length,
-                          separatorBuilder: (_, __) => const SizedBox(height: 8),
-                          itemBuilder: (context, index) {
-                            final addon = _addons[index];
-                            return Card(
-                              child: ListTile(
-                                title: Text(addon.name),
-                                subtitle: Text(
-                                  '${addon.addonType.toUpperCase()} • ${addon.sourceUrl}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Switch(
-                                      value: addon.isActive,
-                                      onChanged: (value) async {
-                                        if (addon.id == null) return;
-                                        await _engine.toggleAddon(addon.id!, value);
-                                        await _loadData();
-                                      },
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(Icons.delete_outline),
-                                      onPressed: () async {
-                                        if (addon.id == null) return;
-                                        await _engine.deleteAddon(addon.id!);
-                                        await _loadData();
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

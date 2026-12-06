@@ -1,5 +1,8 @@
 import 'dart:async';
-import 'package:material_ui/material_ui.dart';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../models/episode.dart';
@@ -7,21 +10,27 @@ import '../models/media_item.dart';
 import '../models/stream_source.dart';
 import '../services/addon_engine_service.dart';
 import '../services/database_service.dart';
+import '../services/floating_player_service.dart';
+import '../services/settings_service.dart';
+
+typedef DataMap = Map<String, dynamic>;
 
 class PlayerScreen extends StatefulWidget {
   final MediaItem item;
   final Episode episode;
-  final List<StreamSource> streams;
-  final int initialStreamIndex;
+  final StreamSource source;
+  final List<StreamSource> availableSources;
   final int startSeconds;
+  final bool resumeFromFloating;
 
   const PlayerScreen({
     super.key,
     required this.item,
     required this.episode,
-    required this.streams,
-    this.initialStreamIndex = 0,
+    required this.source,
+    this.availableSources = const [],
     this.startSeconds = 0,
+    this.resumeFromFloating = false,
   });
 
   @override
@@ -29,101 +38,546 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
-  final DatabaseService _db = DatabaseService();
   final AddonEngineService _engine = AddonEngineService();
+  final DatabaseService _db = DatabaseService();
 
   late final Player _player;
-  late final VideoController _videoController;
+  late final VideoController _controller;
+  late StreamSource _currentSource;
+  List<StreamSource> _sources = [];
+  int _targetStartSeconds = 0;
 
-  StreamSubscription<Duration>? _durationSub;
+  bool _isPreparing = true;
+  String _loadingStatus = 'Conectando stream y cargando búfer...';
+  String? _errorMessage;
+  bool _initialSeekDone = false;
+  bool _autoTracksApplied = false;
+  bool _handedOffToFloating = false;
+  double _playbackRate = 1.0;
+
+  int? _liveSeeders;
+  int? _livePeers;
+  String _downloadSpeed = '';
+  String? _activeTorrHash;
+  String? _activeTorrBaseUrl;
+
+  StreamSubscription<Duration>? _posSub;
   StreamSubscription<Tracks>? _tracksSub;
   StreamSubscription<String>? _errorSub;
-  Timer? _progressTimer;
+  Timer? _syncTimer;
+  Timer? _statsTimer;
 
-  late int _currentStreamIndex;
-  bool _isBuffering = true;
-  bool _appliedInitialSeek = false;
-  bool _markedWatched = false;
-  String _errorMessage = '';
-
-  List<AudioTrack> _audioTracks = [];
-  List<SubtitleTrack> _subtitleTracks = [];
+  static const List<String> _publicTrackers = [
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://open.stealth.si:80/announce',
+    'udp://tracker.torrent.eu.org:451/announce',
+    'udp://tracker.bittor.pw:1337/announce',
+    'http://nyaa.tracker.wf:7777/announce',
+  ];
 
   @override
   void initState() {
     super.initState();
-    _currentStreamIndex = widget.initialStreamIndex;
-    _player = Player();
-    _videoController = VideoController(_player);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
 
-    // escucha pistas disponibles dentro del contenedor mkv
-    _tracksSub = _player.stream.tracks.listen((tracks) {
-      if (!mounted) return;
+    if (widget.resumeFromFloating) {
+      final session = FloatingPlayerService.takeSessionForExpand();
+      if (session != null) {
+        _player = session.player;
+        _controller = session.controller;
+        _currentSource = session.source;
+        _sources = List.of(session.availableSources);
+        _liveSeeders = _currentSource.seeders;
+        _livePeers = _currentSource.peers;
+        _isPreparing = false;
+        _attachListeners();
+        return;
+      }
+    }
+
+    _currentSource = widget.source;
+    _sources = List.of(widget.availableSources);
+    _targetStartSeconds = widget.startSeconds;
+    _liveSeeders = _currentSource.seeders;
+    _livePeers = _currentSource.peers;
+
+    _player = Player();
+    _controller = VideoController(_player);
+    _attachListeners();
+    _openCurrentSource();
+  }
+
+  @override
+  void dispose() {
+    _syncTimer?.cancel();
+    _statsTimer?.cancel();
+    _posSub?.cancel();
+    _tracksSub?.cancel();
+    _errorSub?.cancel();
+
+    if (!_handedOffToFloating) {
+      _saveCurrentProgress();
+      _player.dispose();
+    }
+
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.portraitUp,
+    ]);
+    super.dispose();
+  }
+
+  void _attachListeners() {
+    _errorSub = _player.stream.error.listen((err) {
+      if (err.trim().isEmpty || !mounted) return;
       setState(() {
-        _audioTracks = tracks.audio
-            .where((t) => t.id != 'auto' && t.id != 'no')
-            .toList();
-        _subtitleTracks = tracks.subtitle
-            .where((t) => t.id != 'auto' && t.id != 'no')
-            .toList();
+        _isPreparing = false;
+        _errorMessage = 'Error de reproducción: $err';
       });
     });
 
-    // aplica el salto al segundo guardado en cuanto carga la duracion
-    _durationSub = _player.stream.duration.listen((duration) {
-      if (duration.inSeconds > 0) {
-        if (mounted && _isBuffering) {
-          setState(() => _isBuffering = false);
-        }
-        if (!_appliedInitialSeek &&
-            widget.startSeconds > 0 &&
-            widget.startSeconds < duration.inSeconds) {
-          _appliedInitialSeek = true;
-          _player.seek(Duration(seconds: widget.startSeconds));
-        }
+    _tracksSub = _player.stream.tracks.listen((tracks) {
+      if (_autoTracksApplied) return;
+      if (tracks.audio.length <= 1 && tracks.subtitle.length <= 1) return;
+      _autoTracksApplied = true;
+      _applyPreferredTracks(tracks);
+    });
+
+    _posSub = _player.stream.position.listen((pos) {
+      if (!_initialSeekDone && _targetStartSeconds > 5 && pos.inSeconds >= 1) {
+        _initialSeekDone = true;
+        _player.seek(Duration(seconds: _targetStartSeconds));
       }
     });
 
-    _errorSub = _player.stream.error.listen((err) {
-      if (err.isNotEmpty && mounted) {
+    _syncTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => _saveCurrentProgress(),
+    );
+  }
+
+  // maneja el retroceso para minimizar a ventana flotante si esta habilitada
+  void _handleBackNavigation() {
+    SettingsService.lightHaptic();
+    if (SettingsService.current.enableFloatingPlayer &&
+        !_isPreparing &&
+        _errorMessage == null) {
+      _saveCurrentProgress();
+      _handedOffToFloating = true;
+      FloatingPlayerService.minimize(
+        context: context,
+        player: _player,
+        controller: _controller,
+        item: widget.item,
+        episode: widget.episode,
+        source: _currentSource,
+        availableSources: _sources,
+      );
+    }
+    Navigator.of(context).pop();
+  }
+
+  String _extractQualityBadge(StreamSource src) {
+    final text = '${src.quality} ${src.name}'.toLowerCase();
+    if (text.contains('2160') || text.contains('4k')) return '4K';
+    if (text.contains('1080')) return '1080p';
+    if (text.contains('720')) return '720p';
+    if (text.contains('480')) return '480p';
+    if (text.contains('hls')) return 'HLS';
+    return 'Calidad';
+  }
+
+  // muestra las resoluciones internas y las fuentes alternativas del episodio
+  Future<void> _showQualitySelector() async {
+    SettingsService.lightHaptic();
+
+    if (_sources.isEmpty) {
+      try {
+        final fetched = await _engine.getStreams(widget.item, widget.episode);
+        if (mounted && fetched.isNotEmpty) {
+          setState(() => _sources = fetched);
+        }
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+    final videoTracks = _player.state.tracks.video
+        .where((v) => v.id != 'no' && v.id != 'auto')
+        .toList();
+    final currentVideoTrack = _player.state.track.video;
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF141417),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                if (videoTracks.length > 1) ...[
+                  const Text(
+                    'Resolución del stream',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  ...videoTracks.map((vt) {
+                    final resLabel = (vt.w != null && vt.h != null)
+                        ? '${vt.w}x${vt.h}'
+                        : (vt.title ?? 'Pista ${vt.id}');
+                    return ListTile(
+                      dense: true,
+                      leading: Icon(
+                        vt == currentVideoTrack
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_off,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                      title: Text(resLabel),
+                      onTap: () {
+                        SettingsService.lightHaptic();
+                        _player.setVideoTrack(vt);
+                        Navigator.pop(ctx);
+                      },
+                    );
+                  }),
+                  const Divider(height: 24),
+                ],
+                Text(
+                  'Cambiar fuente / calidad (${_sources.length})',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (_sources.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      'No hay otras fuentes disponibles para este episodio.',
+                      style: TextStyle(color: Colors.white60),
+                    ),
+                  )
+                else
+                  ..._sources.map((src) {
+                    final isCurrent = src.url == _currentSource.url &&
+                        src.infoHash == _currentSource.infoHash &&
+                        src.quality == _currentSource.quality;
+
+                    return ListTile(
+                      dense: true,
+                      leading: Icon(
+                        isCurrent
+                            ? Icons.check_circle
+                            : (src.isTorrent
+                                ? Icons.downloading_rounded
+                                : Icons.play_circle_outline),
+                        color: isCurrent
+                            ? Colors.greenAccent
+                            : Theme.of(context).colorScheme.primary,
+                      ),
+                      title: Text(
+                        src.name,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(
+                        [
+                          src.quality,
+                          if (src.seeders != null) '${src.seeders} seeds',
+                          if (src.size != null) src.size!,
+                        ].join(' • '),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: isCurrent
+                          ? () => Navigator.pop(ctx)
+                          : () {
+                              SettingsService.lightHaptic();
+                              Navigator.pop(ctx);
+                              _switchStreamSource(src);
+                            },
+                    );
+                  }),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // cambia a otra fuente manteniendo el segundo de reproduccion actual
+  Future<void> _switchStreamSource(StreamSource nextSource) async {
+    final currentSec = _player.state.position.inSeconds;
+    _statsTimer?.cancel();
+
+    setState(() {
+      _currentSource = nextSource;
+      _targetStartSeconds = currentSec;
+      _initialSeekDone = false;
+      _autoTracksApplied = false;
+      _isPreparing = true;
+      _errorMessage = null;
+      _loadingStatus = 'Cambiando calidad y reconectando...';
+      _liveSeeders = nextSource.seeders;
+      _livePeers = nextSource.peers;
+      _downloadSpeed = '';
+    });
+
+    await _openCurrentSource();
+  }
+
+  String _buildMagnetWithTrackers() {
+    var link = _currentSource.url.trim();
+    if (link.isEmpty && (_currentSource.infoHash ?? '').isNotEmpty) {
+      link = 'magnet:?xt=urn:btih:${_currentSource.infoHash!.trim()}';
+    }
+    if (link.startsWith('magnet:') && !link.contains('&tr=')) {
+      final trackers = _publicTrackers
+          .map((t) => '&tr=${Uri.encodeComponent(t)}')
+          .join();
+      link = '$link$trackers';
+    }
+    return link;
+  }
+
+  String _formatSpeed(num bytesPerSec) {
+    if (bytesPerSec <= 0) return '';
+    if (bytesPerSec >= 1024 * 1024) {
+      return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    return '${(bytesPerSec / 1024).round()} KB/s';
+  }
+
+  Future<DataMap?> _fetchTorrServerStats(
+    String baseUrl,
+    String hash,
+  ) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/torrents'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'action': 'get', 'hash': hash}),
+          )
+          .timeout(const Duration(seconds: 3));
+
+      if (res.statusCode == 200 && res.body.isNotEmpty) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map) {
+          final info = DataMap.from(decoded);
+          final connSeeds = (info['connected_seeders'] as num?)?.toInt() ?? 0;
+          final activePeers = (info['active_peers'] as num?)?.toInt() ?? 0;
+          final totalPeers = (info['total_peers'] as num?)?.toInt() ?? 0;
+          final speed = (info['download_speed'] as num?) ?? 0;
+
+          if (mounted) {
+            setState(() {
+              if (connSeeds > 0 || _currentSource.seeders == null) {
+                _liveSeeders = connSeeds;
+              }
+              final currentPeers =
+                  activePeers > 0 ? activePeers : totalPeers;
+              if (currentPeers > 0 || _currentSource.peers == null) {
+                _livePeers = currentPeers;
+              }
+              _downloadSpeed = _formatSpeed(speed);
+            });
+          }
+          return info;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<String> _resolveTorrServerStreamUrl() async {
+    final torrBase = await _engine.getTorrServerUrl();
+    final cleanBase = torrBase.endsWith('/')
+        ? torrBase.substring(0, torrBase.length - 1)
+        : torrBase;
+
+    final magnet = _buildMagnetWithTrackers();
+    if (magnet.isEmpty) {
+      throw Exception('El torrent no contiene un enlace magnet o hash válido.');
+    }
+
+    if (mounted) {
+      setState(() => _loadingStatus = 'Enviando torrent a TorrServer...');
+    }
+
+    final addRes = await http
+        .post(
+          Uri.parse('$cleanBase/torrents'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'action': 'add',
+            'link': magnet,
+            'title': '${widget.item.title} - Ep ${widget.episode.number}',
+            'save_to_db': false,
+          }),
+        )
+        .timeout(const Duration(seconds: 6));
+
+    if (addRes.statusCode != 200) {
+      throw Exception('TorrServer respondió HTTP ${addRes.statusCode}');
+    }
+
+    final addedData = jsonDecode(addRes.body);
+    final hash = (addedData is Map ? addedData['hash']?.toString() : null) ??
+        (_currentSource.infoHash ?? '');
+
+    if (hash.isEmpty) {
+      final fallbackIdx =
+          _currentSource.fileIdx > 0 ? _currentSource.fileIdx : 1;
+      return '$cleanBase/stream?link=${Uri.encodeComponent(magnet)}&index=$fallbackIdx&play';
+    }
+
+    _activeTorrBaseUrl = cleanBase;
+    _activeTorrHash = hash;
+
+    if (mounted) {
+      setState(() => _loadingStatus = 'Buscando peers y metadatos...');
+    }
+
+    int selectedFileId =
+        _currentSource.fileIdx > 0 ? _currentSource.fileIdx : 1;
+    for (int i = 0; i < 8; i++) {
+      await Future.delayed(const Duration(seconds: 1));
+      final info = await _fetchTorrServerStats(cleanBase, hash);
+      if (info != null && info['file_stats'] is List) {
+        final files = (info['file_stats'] as List).whereType().toList();
+        if (files.isNotEmpty) {
+          selectedFileId = _pickBestVideoFileId(files);
+          break;
+        }
+      }
+    }
+
+    _statsTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (_activeTorrBaseUrl != null && _activeTorrHash != null) {
+        _fetchTorrServerStats(_activeTorrBaseUrl!, _activeTorrHash!);
+      }
+    });
+
+    return '$cleanBase/stream?link=${Uri.encodeComponent(hash)}&index=$selectedFileId&play';
+  }
+
+  int _pickBestVideoFileId(List files) {
+    final videoExts = ['.mkv', '.mp4', '.avi', '.webm'];
+    final videos = files.where((f) {
+      final path = (f['path'] ?? '').toString().toLowerCase();
+      return videoExts.any((ext) => path.endsWith(ext));
+    }).toList();
+
+    final candidates = videos.isNotEmpty ? videos : files;
+    final epNum = widget.episode.number;
+    final padded = epNum.toString().padLeft(2, '0');
+    final epRegex = RegExp('(?:^|[^0-9])0?$epNum(?:[^0-9]|\$)');
+
+    for (final f in candidates) {
+      final path = (f['path'] ?? '').toString();
+      if (path.contains(' $padded ') ||
+          path.contains('E$padded') ||
+          path.contains(' - $padded') ||
+          epRegex.hasMatch(path)) {
+        return (f['id'] as num?)?.toInt() ?? 1;
+      }
+    }
+
+    candidates.sort((a, b) {
+      final lenA = (a['length'] as num?)?.toInt() ?? 0;
+      final lenB = (b['length'] as num?)?.toInt() ?? 0;
+      return lenB.compareTo(lenA);
+    });
+
+    return (candidates.first['id'] as num?)?.toInt() ?? 1;
+  }
+
+  Future<void> _openCurrentSource() async {
+    try {
+      String playableUrl = _currentSource.url;
+
+      if (_currentSource.isTorrent) {
+        playableUrl = await _resolveTorrServerStreamUrl();
+      }
+
+      if (playableUrl.isEmpty) {
+        throw Exception('No se obtuvo una URL válida para reproducir.');
+      }
+
+      await _player.open(
+        Media(
+          playableUrl,
+          httpHeaders: _currentSource.headers.isNotEmpty
+              ? _currentSource.headers
+              : null,
+        ),
+      );
+
+      if (mounted) {
+        setState(() => _isPreparing = false);
+      }
+    } catch (e) {
+      if (mounted) {
         setState(() {
-          _isBuffering = false;
-          _errorMessage = err;
+          _isPreparing = false;
+          _errorMessage = e.toString().replaceFirst('Exception: ', '');
         });
       }
-    });
-
-    _openCurrentStream();
-
-    _progressTimer = Timer.periodic(
-      const Duration(seconds: 10),
-      (_) => _syncProgress(),
-    );
+    }
   }
 
-  Future<void> _openCurrentStream() async {
-    setState(() {
-      _isBuffering = true;
-      _errorMessage = '';
-    });
+  void _applyPreferredTracks(Tracks tracks) {
+    final pref = SettingsService.current.preferredLanguage.toLowerCase();
+    final aliases = _languageAliases(pref);
 
-    final stream = widget.streams[_currentStreamIndex];
-    final torrUrl = await _engine.getTorrServerUrl();
-    final playbackUrl = stream.resolvePlaybackUrl(torrUrl);
+    for (final audio in tracks.audio) {
+      final lang = (audio.language ?? '').toLowerCase();
+      final title = (audio.title ?? '').toLowerCase();
+      if (aliases.any((a) => lang.contains(a) || title.contains(a))) {
+        _player.setAudioTrack(audio);
+        break;
+      }
+    }
 
-    await _player.open(
-      Media(
-        playbackUrl,
-        httpHeaders: stream.headers,
-      ),
-      play: true,
-    );
+    for (final sub in tracks.subtitle) {
+      if (sub.id == 'no' || sub.id == 'auto') continue;
+      final lang = (sub.language ?? '').toLowerCase();
+      final title = (sub.title ?? '').toLowerCase();
+      if (aliases.any((a) => lang.contains(a) || title.contains(a))) {
+        _player.setSubtitleTrack(sub);
+        break;
+      }
+    }
   }
 
-  Future<void> _syncProgress() async {
+  List<String> _languageAliases(String code) {
+    switch (code) {
+      case 'es':
+        return ['es', 'spa', 'spanish', 'español', 'latino', 'castellano'];
+      case 'en':
+        return ['en', 'eng', 'english', 'inglés'];
+      case 'ja':
+        return ['ja', 'jpn', 'japanese', 'japonés'];
+      default:
+        return [code];
+    }
+  }
+
+  Future<void> _saveCurrentProgress() async {
     final pos = _player.state.position.inSeconds;
     final dur = _player.state.duration.inSeconds;
-    if (pos <= 0) return;
+    if (pos <= 5 || dur <= 0) return;
 
     try {
       await _db.saveWatchProgress(
@@ -134,196 +588,376 @@ class _PlayerScreenState extends State<PlayerScreen> {
         progressSeconds: pos,
         durationSeconds: dur,
       );
+    } catch (_) {}
+  }
 
-      if (!_markedWatched && dur > 0 && (pos / dur) >= 0.90) {
-        _markedWatched = true;
-        await _db.toggleWatchedEpisode(
-          mediaId: widget.item.id,
-          addonKey: widget.item.addonKey,
-          season: widget.episode.season,
-          episode: widget.episode.number,
-          currentlyWatched: false,
+  void _seekRelative(int deltaSeconds) {
+    SettingsService.lightHaptic();
+    final current = _player.state.position;
+    final total = _player.state.duration;
+    var target = current + Duration(seconds: deltaSeconds);
+    if (target < Duration.zero) target = Duration.zero;
+    if (total > Duration.zero && target > total) target = total;
+    _player.seek(target);
+  }
+
+  void _cyclePlaybackSpeed() {
+    SettingsService.lightHaptic();
+    const rates = [1.0, 1.25, 1.5, 2.0];
+    final nextIndex = (rates.indexOf(_playbackRate) + 1) % rates.length;
+    setState(() => _playbackRate = rates[nextIndex]);
+    _player.setRate(_playbackRate);
+  }
+
+  void _showTrackSelector() {
+    SettingsService.lightHaptic();
+    final tracks = _player.state.tracks;
+    final currentAudio = _player.state.track.audio;
+    final currentSub = _player.state.track.subtitle;
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF141417),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                const Text(
+                  'Pistas de audio',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                ...tracks.audio.map((audio) {
+                  final label = [
+                    if (audio.title != null && audio.title!.isNotEmpty)
+                      audio.title,
+                    if (audio.language != null && audio.language!.isNotEmpty)
+                      '(${audio.language})',
+                  ].join(' ');
+
+                  return ListTile(
+                    dense: true,
+                    leading: Icon(
+                      audio == currentAudio
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_off,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    title: Text(
+                      label.isEmpty ? 'Pista ${audio.id}' : label,
+                    ),
+                    onTap: () {
+                      SettingsService.lightHaptic();
+                      _player.setAudioTrack(audio);
+                      Navigator.pop(ctx);
+                    },
+                  );
+                }),
+                const Divider(height: 24),
+                const Text(
+                  'Subtítulos',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                ...tracks.subtitle.map((sub) {
+                  final label = [
+                    if (sub.title != null && sub.title!.isNotEmpty) sub.title,
+                    if (sub.language != null && sub.language!.isNotEmpty)
+                      '(${sub.language})',
+                  ].join(' ');
+
+                  return ListTile(
+                    dense: true,
+                    leading: Icon(
+                      sub == currentSub
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_off,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    title: Text(
+                      sub.id == 'no'
+                          ? 'Desactivados'
+                          : (label.isEmpty ? 'Subtítulo ${sub.id}' : label),
+                    ),
+                    onTap: () {
+                      SettingsService.lightHaptic();
+                      _player.setSubtitleTrack(sub);
+                      Navigator.pop(ctx);
+                    },
+                  );
+                }),
+              ],
+            ),
+          ),
         );
-      }
-    } catch (_) {
-      // evita interrumpir la reproduccion si falla la red
+      },
+    );
+  }
+
+  Widget _buildTorrentStatsBadge() {
+    if (!_currentSource.isTorrent) return const SizedBox.shrink();
+    if (_liveSeeders == null && _livePeers == null) {
+      return const SizedBox.shrink();
     }
-  }
 
-  Future<void> _switchStream(int index) async {
-    if (index == _currentStreamIndex) return;
-    _appliedInitialSeek = true;
-    setState(() => _currentStreamIndex = index);
-    await _openCurrentStream();
-  }
-
-  @override
-  void dispose() {
-    _progressTimer?.cancel();
-    _syncProgress();
-    _durationSub?.cancel();
-    _tracksSub?.cancel();
-    _errorSub?.cancel();
-    _player.dispose();
-    super.dispose();
+    return Container(
+      margin: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: Colors.black54,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white24),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_liveSeeders != null) ...[
+            const Icon(
+              Icons.upload_rounded,
+              size: 14,
+              color: Colors.greenAccent,
+            ),
+            const SizedBox(width: 3),
+            Text(
+              '$_liveSeeders',
+              style: const TextStyle(
+                color: Colors.greenAccent,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+          if (_liveSeeders != null && _livePeers != null)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                '•',
+                style: TextStyle(color: Colors.white38, fontSize: 12),
+              ),
+            ),
+          if (_livePeers != null) ...[
+            const Icon(
+              Icons.people_outline_rounded,
+              size: 14,
+              color: Colors.lightBlueAccent,
+            ),
+            const SizedBox(width: 3),
+            Text(
+              '$_livePeers',
+              style: const TextStyle(
+                color: Colors.lightBlueAccent,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+          if (_downloadSpeed.isNotEmpty) ...[
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 6),
+              child: Text(
+                '•',
+                style: TextStyle(color: Colors.white38, fontSize: 12),
+              ),
+            ),
+            Text(
+              _downloadSpeed,
+              style: const TextStyle(
+                color: Colors.white70,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final currentStream = widget.streams[_currentStreamIndex];
+    final settings = SettingsService.current;
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          'T${widget.episode.season} E${widget.episode.number} • ${widget.episode.title}',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-      ),
-      body: ListView(
-        children: [
-          AspectRatio(
-            aspectRatio: 16 / 9,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                Video(controller: _videoController),
-                if (_isBuffering && _errorMessage.isEmpty)
-                  Container(
-                    color: Colors.black54,
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _handleBackNavigation();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          children: [
+            if (_isPreparing)
+              Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 14),
+                    Text(
+                      _loadingStatus,
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                    if (_currentSource.isTorrent &&
+                        (_liveSeeders != null || _livePeers != null)) ...[
+                      const SizedBox(height: 12),
+                      _buildTorrentStatsBadge(),
+                    ],
+                  ],
+                ),
+              )
+            else if (_errorMessage != null)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        color: Colors.redAccent,
+                        size: 46,
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        _errorMessage!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: () {
+                          SettingsService.lightHaptic();
+                          Navigator.pop(context);
+                        },
+                        child: const Text('Volver'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              Stack(
+                children: [
+                  Video(
+                    controller: _controller,
+                    subtitleViewConfiguration: SubtitleViewConfiguration(
+                      style: TextStyle(
+                        height: 1.35,
+                        fontSize: settings.subtitleFontSize,
+                        color: settings.subtitleColor,
+                        fontWeight: FontWeight.w600,
+                        backgroundColor: const Color(0x88000000),
+                      ),
+                      padding: const EdgeInsets.fromLTRB(24, 0, 24, 34),
+                    ),
+                  ),
+                  Positioned.fill(
+                    top: 64,
+                    bottom: 74,
+                    child: Row(
                       children: [
-                        const CircularProgressIndicator(),
-                        if (currentStream.isTorrent) ...[
-                          const SizedBox(height: 10),
-                          const Text(
-                            'Conectando peers vía TorrServer...',
-                            style: TextStyle(fontSize: 12),
+                        Expanded(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onDoubleTap: () => _seekRelative(-10),
                           ),
-                        ],
+                        ),
+                        const Spacer(),
+                        Expanded(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            onDoubleTap: () => _seekRelative(10),
+                          ),
+                        ),
                       ],
                     ),
                   ),
-                if (_errorMessage.isNotEmpty)
-                  Container(
-                    color: Colors.black87,
-                    padding: const EdgeInsets.all(16),
-                    child: Text(
-                      currentStream.isTorrent
-                          ? 'No se pudo conectar con TorrServer.\nVerifica que TorrServer esté activo.\n($_errorMessage)'
-                          : 'Error de reproducción: $_errorMessage',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.redAccent),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.item.title,
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  currentStream.quality,
-                  style: const TextStyle(color: Colors.white70, fontSize: 13),
-                ),
-                if (_audioTracks.length > 1) ...[
-                  const SizedBox(height: 16),
-                  Text(
-                    'Pista de audio',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    children: _audioTracks.map((track) {
-                      final selected = _player.state.track.audio == track;
-                      return ChoiceChip(
-                        label: Text(track.title ?? track.language ?? 'Audio ${track.id}'),
-                        selected: selected,
-                        onSelected: (_) {
-                          _player.setAudioTrack(track);
-                          setState(() {});
-                        },
-                      );
-                    }).toList(),
-                  ),
                 ],
-                if (_subtitleTracks.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  Text(
-                    'Subtítulos',
-                    style: Theme.of(context).textTheme.titleSmall,
+              ),
+            // barra superior flotante
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.black87, Colors.transparent],
                   ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
+                ),
+                child: SafeArea(
+                  bottom: false,
+                  child: Row(
                     children: [
-                      ChoiceChip(
-                        label: const Text('Desactivados'),
-                        selected: _player.state.track.subtitle == SubtitleTrack.no(),
-                        onSelected: (_) {
-                          _player.setSubtitleTrack(SubtitleTrack.no());
-                          setState(() {});
-                        },
+                      IconButton(
+                        icon:
+                            const Icon(Icons.arrow_back, color: Colors.white),
+                        onPressed: _handleBackNavigation,
                       ),
-                      ..._subtitleTracks.map((track) {
-                        final selected = _player.state.track.subtitle == track;
-                        return ChoiceChip(
-                          label: Text(track.title ?? track.language ?? 'Sub ${track.id}'),
-                          selected: selected,
-                          onSelected: (_) {
-                            _player.setSubtitleTrack(track);
-                            setState(() {});
-                          },
-                        );
-                      }),
+                      Expanded(
+                        child: Text(
+                          '${widget.item.title} • Ep ${widget.episode.number}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      if (!_isPreparing && _errorMessage == null) ...[
+                        _buildTorrentStatsBadge(),
+                        TextButton.icon(
+                          onPressed: _showQualitySelector,
+                          icon: const Icon(
+                            Icons.high_quality_outlined,
+                            size: 18,
+                            color: Colors.white,
+                          ),
+                          label: Text(
+                            _extractQualityBadge(_currentSource),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: _cyclePlaybackSpeed,
+                          child: Text(
+                            '${_playbackRate}x',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(
+                            Icons.subtitles_outlined,
+                            color: Colors.white,
+                          ),
+                          tooltip: 'Audio y subtítulos',
+                          onPressed: _showTrackSelector,
+                        ),
+                      ],
                     ],
                   ),
-                ],
-                if (widget.streams.length > 1) ...[
-                  const SizedBox(height: 20),
-                  Text(
-                    'Fuentes / Torrents disponibles',
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                  const SizedBox(height: 8),
-                  ...widget.streams.asMap().entries.map((entry) {
-                    final idx = entry.key;
-                    final s = entry.value;
-                    return Card(
-                      child: ListTile(
-                        dense: true,
-                        leading: Icon(
-                          s.isTorrent ? Icons.downloading : Icons.play_arrow,
-                          color: idx == _currentStreamIndex
-                              ? Colors.lightBlueAccent
-                              : null,
-                        ),
-                        title: Text(s.name),
-                        subtitle: Text(
-                          s.quality,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        selected: idx == _currentStreamIndex,
-                        onTap: () => _switchStream(idx),
-                      ),
-                    );
-                  }),
-                ],
-              ],
+                ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

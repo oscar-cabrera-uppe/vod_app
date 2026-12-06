@@ -5,32 +5,23 @@ class StreamSource {
   final String? infoHash;
   final int fileIdx;
   final Map<String, String> headers;
+  final int? seeders;
+  final int? peers;
+  final String? size;
 
-  StreamSource({
+  const StreamSource({
     required this.name,
-    this.quality = 'Auto',
+    required this.quality,
     this.url = '',
     this.infoHash,
     this.fileIdx = 0,
     this.headers = const {},
+    this.seeders,
+    this.peers,
+    this.size,
   });
 
-  // detecta si la fuente es un enlace magnet o un hash torrent
   bool get isTorrent =>
-      (infoHash != null && infoHash!.isNotEmpty) || url.startsWith('magnet:');
-
-  // convierte enlaces torrent a stream http usando torrserver
-  String resolvePlaybackUrl(String torrServerUrl) {
-    if (!isTorrent) return url;
-
-    final cleanBase = torrServerUrl.endsWith('/')
-        ? torrServerUrl.substring(0, torrServerUrl.length - 1)
-        : torrServerUrl;
-
-    final magnetLink = url.startsWith('magnet:')
-        ? url
-        : 'magnet:?xt=urn:btih:$infoHash';
-
-    return '$cleanBase/stream/video.mkv?link=${Uri.encodeComponent(magnetLink)}&index=$fileIdx&play';
-  }
+      (infoHash != null && infoHash!.trim().isNotEmpty) ||
+      url.trim().startsWith('magnet:');
 }
