@@ -1,41 +1,108 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'addon_engine_service.dart';
 
 class EmbeddedTorrServerService {
-  static const MethodChannel _channel = MethodChannel('vod_app/torrserver');
   static const String localUrl = 'http://127.0.0.1:8090';
+  static Process? _serverProcess;
 
   static final ValueNotifier<bool> isRunning = ValueNotifier<bool>(false);
   static final ValueNotifier<bool> binaryAvailable = ValueNotifier<bool>(true);
 
-  // iniciamos el proceso embebido y esperamos respuesta en localhost
+  // localizamos libtorrserver.so en el directorio nativo donde android extrae libflutter.so
+  static Future<File?> _findTorrServerBinary() async {
+    try {
+      final lines = await File('/proc/self/maps').readAsLines();
+      for (final line in lines) {
+        final slashIdx = line.indexOf('/');
+        if (slashIdx == -1) continue;
+        final mappedPath = line.substring(slashIdx).trim();
+        if (mappedPath.endsWith('/libflutter.so')) {
+          final nativeDir = File(mappedPath).parent.path;
+          final candidate = File('$nativeDir/libtorrserver.so');
+          if (await candidate.exists()) {
+            return candidate;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Error buscando libtorrserver.so: $e');
+    }
+    return null;
+  }
+
+  // obtenemos la carpeta privada de almacenamiento interno de la app
+  static Future<Directory> _getStorageDirectory() async {
+    try {
+      final rawCmd = await File('/proc/self/cmdline').readAsString();
+      final pkg = rawCmd.split('\x00').first.trim();
+      if (pkg.isNotEmpty) {
+        final userDir = Directory('/data/user/0/$pkg/files/torrserver');
+        if (await userDir.parent.exists()) {
+          return await userDir.create(recursive: true);
+        }
+        final dataDir = Directory('/data/data/$pkg/files/torrserver');
+        if (await dataDir.parent.exists()) {
+          return await dataDir.create(recursive: true);
+        }
+      }
+    } catch (e) {
+      debugPrint('Error resolviendo directorio interno: $e');
+    }
+    final fallback = Directory('${Directory.systemTemp.path}/torrserver');
+    return await fallback.create(recursive: true);
+  }
+
+  // iniciamos el proceso local y esperamos a que responda en localhost
   static Future<bool> ensureStarted() async {
     if (!Platform.isAndroid) return false;
 
+    if (await pingLocal()) {
+      isRunning.value = true;
+      binaryAvailable.value = true;
+      await AddonEngineService().setTorrServerUrl(localUrl);
+      return true;
+    }
+
+    final binaryFile = await _findTorrServerBinary();
+    if (binaryFile == null) {
+      binaryAvailable.value = false;
+      isRunning.value = false;
+      return false;
+    }
+    binaryAvailable.value = true;
+
     try {
-      final started =
-          await _channel.invokeMethod<bool>('startServer') ?? false;
-      binaryAvailable.value = started;
-      if (!started) {
-        isRunning.value = false;
-        return false;
-      }
+      final storageDir = await _getStorageDirectory();
+      final process = await Process.start(
+        binaryFile.path,
+        ['--port', '8090', '--path', storageDir.path],
+        workingDirectory: storageDir.path,
+      );
+      _serverProcess = process;
+
+      // drenamos stdout y stderr para evitar bloqueos del buffer del sistema
+      process.stdout.drain<void>();
+      process.stderr.drain<void>();
+      process.exitCode.then((_) {
+        if (_serverProcess == process) {
+          _serverProcess = null;
+          isRunning.value = false;
+        }
+      });
 
       for (int i = 0; i < 10; i++) {
         if (await pingLocal()) {
           isRunning.value = true;
-          final engine = AddonEngineService();
-          await engine.setTorrServerUrl(localUrl);
+          await AddonEngineService().setTorrServerUrl(localUrl);
           return true;
         }
         await Future.delayed(const Duration(milliseconds: 400));
       }
-    } catch (_) {
-      binaryAvailable.value = false;
+    } catch (e) {
+      debugPrint('Error iniciando TorrServer embebido: $e');
     }
 
     isRunning.value = false;
@@ -53,11 +120,9 @@ class EmbeddedTorrServerService {
     }
   }
 
-  static Future<void> stop() async {
-    if (!Platform.isAndroid) return;
-    try {
-      await _channel.invokeMethod('stopServer');
-    } catch (_) {}
+  static void stop() {
+    _serverProcess?.kill();
+    _serverProcess = null;
     isRunning.value = false;
   }
 
@@ -97,16 +162,12 @@ class EmbeddedTorrServerService {
     } catch (_) {}
 
     try {
-      final path = await _channel.invokeMethod<String>('getStoragePath');
-      if (path != null && path.isNotEmpty) {
-        final dir = Directory(path);
-        if (await dir.exists()) {
-          await for (final entity in dir.list()) {
-            final name = entity.uri.pathSegments.last;
-            // conservamos el archivo de ajustes y borramos el cache de piezas
-            if (name != 'settings.json') {
-              await entity.delete(recursive: true);
-            }
+      final dir = await _getStorageDirectory();
+      if (await dir.exists()) {
+        await for (final entity in dir.list()) {
+          final name = entity.uri.pathSegments.last;
+          if (name != 'settings.json') {
+            await entity.delete(recursive: true);
           }
         }
       }
