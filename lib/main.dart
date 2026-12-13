@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/app_theme.dart';
@@ -11,6 +12,8 @@ import 'services/settings_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // permitimos la rotacion libre en toda la aplicacion
+  await SystemChrome.setPreferredOrientations([]);
   MediaKit.ensureInitialized();
   await SettingsService.init();
   await SupabaseConfig.initialize();

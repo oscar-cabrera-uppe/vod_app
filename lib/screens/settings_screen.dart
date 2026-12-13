@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 import '../core/app_theme.dart';
 import '../models/app_settings.dart';
 import '../services/addon_engine_service.dart';
+import '../services/embedded_torrserver_service.dart';
 import '../services/floating_player_service.dart';
 import '../services/settings_service.dart';
 import '../widgets/app_scaffold.dart';
@@ -118,6 +119,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       sets['CacheSize'] = _cacheMb * 1024 * 1024;
       sets['PreloadCache'] = _preloadPercent;
       sets['ReaderReadAHead'] = 95;
+      sets['UseDisk'] = SettingsService.current.torrUseDiskCache;
 
       final setRes = await http
           .post(
@@ -330,7 +332,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                       Slider(
-                        value: settings.catalogLimit.toDouble().clamp(20.0, 200.0),
+                        value:
+                            settings.catalogLimit.toDouble().clamp(20.0, 200.0),
                         min: 20,
                         max: 200,
                         divisions: 18,
@@ -465,11 +468,83 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      ValueListenableBuilder<bool>(
+                        valueListenable: EmbeddedTorrServerService.isRunning,
+                        builder: (context, running, _) {
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              running
+                                  ? Icons.check_circle
+                                  : Icons.error_outline,
+                              color: running
+                                  ? Colors.greenAccent
+                                  : Colors.orangeAccent,
+                            ),
+                            title: Text(
+                              running
+                                  ? 'Motor interno activo (127.0.0.1:8090)'
+                                  : 'Motor interno detenido',
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: Text(
+                              EmbeddedTorrServerService.binaryAvailable.value
+                                  ? 'Ejecutándose directamente dentro de la app'
+                                  : 'Falta libtorrserver.so en jniLibs/arm64-v8a',
+                            ),
+                            trailing: TextButton(
+                              onPressed: () async {
+                                SettingsService.lightHaptic();
+                                final ok = await EmbeddedTorrServerService
+                                    .ensureStarted();
+                                if (mounted) {
+                                  _showSnack(
+                                    ok
+                                        ? 'Motor interno iniciado correctamente'
+                                        : 'No se encontró libtorrserver.so en el APK',
+                                  );
+                                }
+                              },
+                              child: const Text('Iniciar'),
+                            ),
+                          );
+                        },
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Guardar caché en el teléfono'),
+                        subtitle: const Text(
+                          'Almacena piezas en disco local para no redescargar',
+                        ),
+                        value: settings.torrUseDiskCache,
+                        onChanged: SettingsService.setTorrUseDiskCache,
+                      ),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            SettingsService.lightHaptic();
+                            final count = await EmbeddedTorrServerService
+                                .clearLocalCache();
+                            if (mounted) {
+                              _showSnack(
+                                'Caché local liberada ($count torrents eliminados)',
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.cleaning_services_outlined),
+                          label: const Text(
+                            'Limpiar caché almacenada en el teléfono',
+                          ),
+                        ),
+                      ),
+                      const Divider(height: 24),
                       TextField(
                         controller: _torrUrlController,
                         decoration: const InputDecoration(
                           labelText: 'Dirección de TorrServer',
-                          hintText: 'http://192.168.1.73:8090',
+                          hintText: 'http://127.0.0.1:8090',
                           prefixIcon: Icon(Icons.dns_outlined),
                         ),
                       ),

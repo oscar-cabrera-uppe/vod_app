@@ -117,4 +117,10 @@ class SettingsService {
       ),
     );
   }
+
+  // guarda la preferencia de almacenamiento en disco local para torrserver
+  static Future<void> setTorrUseDiskCache(bool enabled) async {
+    lightHaptic();
+    await update(current.copyWith(torrUseDiskCache: enabled));
+  }
 }

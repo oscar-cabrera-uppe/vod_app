@@ -78,11 +78,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void initState() {
     super.initState();
+    // activamos pantalla completa y permitimos giro libre en vertical y horizontal
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
+    SystemChrome.setPreferredOrientations([]);
 
     if (widget.resumeFromFloating) {
       final session = FloatingPlayerService.takeSessionForExpand();
@@ -124,10 +122,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _player.dispose();
     }
 
+    // restauramos barras del sistema manteniendo la rotacion libre
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-    ]);
+    SystemChrome.setPreferredOrientations([]);
     super.dispose();
   }
 
@@ -160,7 +157,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  // maneja el retroceso para minimizar a ventana flotante si esta habilitada
+  // minimizamos a ventana flotante al retroceder si esta activada
   void _handleBackNavigation() {
     SettingsService.lightHaptic();
     if (SettingsService.current.enableFloatingPlayer &&
@@ -181,6 +178,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
     Navigator.of(context).pop();
   }
 
+  // giramos la pantalla manualmente y devolvemos el control al sensor
+  Future<void> _toggleOrientation() async {
+    SettingsService.lightHaptic();
+    final isLandscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
+
+    await SystemChrome.setPreferredOrientations(
+      isLandscape
+          ? [DeviceOrientation.portraitUp]
+          : [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight],
+    );
+
+    Future.delayed(const Duration(seconds: 2), () {
+      if (mounted) {
+        SystemChrome.setPreferredOrientations([]);
+      }
+    });
+  }
+
   String _extractQualityBadge(StreamSource src) {
     final text = '${src.quality} ${src.name}'.toLowerCase();
     if (text.contains('2160') || text.contains('4k')) return '4K';
@@ -191,7 +207,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return 'Calidad';
   }
 
-  // muestra las resoluciones internas y las fuentes alternativas del episodio
+  // mostramos resoluciones internas y fuentes alternativas del episodio
   Future<void> _showQualitySelector() async {
     SettingsService.lightHaptic();
 
@@ -315,7 +331,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  // cambia a otra fuente manteniendo el segundo de reproduccion actual
+  // cambiamos a otra fuente manteniendo el segundo de reproduccion actual
   Future<void> _switchStreamSource(StreamSource nextSource) async {
     final currentSec = _player.state.position.inSeconds;
     _statsTimer?.cancel();
@@ -700,15 +716,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  Widget _buildTorrentStatsBadge() {
+  Widget _buildTorrentStatsBadge({required bool showSpeed}) {
     if (!_currentSource.isTorrent) return const SizedBox.shrink();
     if (_liveSeeders == null && _livePeers == null) {
       return const SizedBox.shrink();
     }
 
     return Container(
-      margin: const EdgeInsets.only(right: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      margin: const EdgeInsets.only(right: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: Colors.black54,
         borderRadius: BorderRadius.circular(12),
@@ -720,49 +736,49 @@ class _PlayerScreenState extends State<PlayerScreen> {
           if (_liveSeeders != null) ...[
             const Icon(
               Icons.upload_rounded,
-              size: 14,
+              size: 13,
               color: Colors.greenAccent,
             ),
-            const SizedBox(width: 3),
+            const SizedBox(width: 2),
             Text(
               '$_liveSeeders',
               style: const TextStyle(
                 color: Colors.greenAccent,
-                fontSize: 12,
+                fontSize: 11,
                 fontWeight: FontWeight.w600,
               ),
             ),
           ],
           if (_liveSeeders != null && _livePeers != null)
             const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 6),
+              padding: EdgeInsets.symmetric(horizontal: 4),
               child: Text(
                 '•',
-                style: TextStyle(color: Colors.white38, fontSize: 12),
+                style: TextStyle(color: Colors.white38, fontSize: 11),
               ),
             ),
           if (_livePeers != null) ...[
             const Icon(
               Icons.people_outline_rounded,
-              size: 14,
+              size: 13,
               color: Colors.lightBlueAccent,
             ),
-            const SizedBox(width: 3),
+            const SizedBox(width: 2),
             Text(
               '$_livePeers',
               style: const TextStyle(
                 color: Colors.lightBlueAccent,
-                fontSize: 12,
+                fontSize: 11,
                 fontWeight: FontWeight.w600,
               ),
             ),
           ],
-          if (_downloadSpeed.isNotEmpty) ...[
+          if (showSpeed && _downloadSpeed.isNotEmpty) ...[
             const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 6),
+              padding: EdgeInsets.symmetric(horizontal: 4),
               child: Text(
                 '•',
-                style: TextStyle(color: Colors.white38, fontSize: 12),
+                style: TextStyle(color: Colors.white38, fontSize: 11),
               ),
             ),
             Text(
@@ -781,6 +797,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   Widget build(BuildContext context) {
     final settings = SettingsService.current;
+    final isLandscape =
+        MediaQuery.orientationOf(context) == Orientation.landscape;
 
     return PopScope(
       canPop: false,
@@ -806,7 +824,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     if (_currentSource.isTorrent &&
                         (_liveSeeders != null || _livePeers != null)) ...[
                       const SizedBox(height: 12),
-                      _buildTorrentStatsBadge(),
+                      _buildTorrentStatsBadge(showSpeed: true),
                     ],
                   ],
                 ),
@@ -846,6 +864,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 children: [
                   Video(
                     controller: _controller,
+                    fit: BoxFit.contain,
                     subtitleViewConfiguration: SubtitleViewConfiguration(
                       style: TextStyle(
                         height: 1.35,
@@ -880,14 +899,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
                 ],
               ),
-            // barra superior flotante
+            // barra superior adaptable a vertical y horizontal
             Positioned(
               top: 0,
               left: 0,
               right: 0,
               child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
@@ -900,8 +918,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   child: Row(
                     children: [
                       IconButton(
-                        icon:
-                            const Icon(Icons.arrow_back, color: Colors.white),
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.arrow_back, color: Colors.white),
                         onPressed: _handleBackNavigation,
                       ),
                       Expanded(
@@ -916,35 +934,65 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                       ),
                       if (!_isPreparing && _errorMessage == null) ...[
-                        _buildTorrentStatsBadge(),
+                        _buildTorrentStatsBadge(showSpeed: isLandscape),
                         TextButton.icon(
+                          style: TextButton.styleFrom(
+                            minimumSize: Size.zero,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
                           onPressed: _showQualitySelector,
                           icon: const Icon(
                             Icons.high_quality_outlined,
-                            size: 18,
+                            size: 17,
                             color: Colors.white,
                           ),
                           label: Text(
                             _extractQualityBadge(_currentSource),
                             style: const TextStyle(
                               color: Colors.white,
+                              fontSize: 12,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
                         TextButton(
+                          style: TextButton.styleFrom(
+                            minimumSize: Size.zero,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 4,
+                            ),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
                           onPressed: _cyclePlaybackSpeed,
                           child: Text(
                             '${_playbackRate}x',
                             style: const TextStyle(
                               color: Colors.white,
+                              fontSize: 12,
                               fontWeight: FontWeight.bold,
                             ),
                           ),
                         ),
                         IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(
+                            Icons.screen_rotation_outlined,
+                            size: 20,
+                            color: Colors.white,
+                          ),
+                          tooltip: 'Girar pantalla',
+                          onPressed: _toggleOrientation,
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
                           icon: const Icon(
                             Icons.subtitles_outlined,
+                            size: 20,
                             color: Colors.white,
                           ),
                           tooltip: 'Audio y subtítulos',

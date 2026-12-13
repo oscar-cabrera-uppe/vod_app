@@ -33,7 +33,7 @@ class FloatingPlayerService {
 
   static bool get hasActiveSession => activeSession != null;
 
-  // minimiza el reproductor activo a una ventana flotante sobre la app
+  // minimizamos el reproductor activo en una ventana flotante sobre la app
   static void minimize({
     required BuildContext context,
     required Player player,
@@ -64,7 +64,7 @@ class FloatingPlayerService {
     overlay.insert(_overlayEntry!);
   }
 
-  // quita la capa flotante sin destruir el reproductor para volver a pantalla completa
+  // retiramos la capa flotante sin cerrar el video para volver a pantalla completa
   static FloatingPlayerSession? takeSessionForExpand() {
     _removeOverlayOnly();
     final session = activeSession;
@@ -72,7 +72,7 @@ class FloatingPlayerService {
     return session;
   }
 
-  // guarda progreso, detiene el video y elimina la ventana flotante
+  // guardamos el avance, detenemos el video y cerramos la ventana flotante
   static Future<void> closeAndDispose() async {
     _removeOverlayOnly();
     final session = activeSession;
@@ -149,12 +149,17 @@ class _FloatingMiniPlayerWidgetState extends State<_FloatingMiniPlayerWidget> {
     final session = FloatingPlayerService.activeSession;
     if (session == null) return const SizedBox.shrink();
 
-    final screen = MediaQuery.of(context).size;
+    // recalculamos los limites de pantalla al girar entre vertical y horizontal
+    final screen = MediaQuery.sizeOf(context);
     const width = 216.0;
     const height = 122.0;
 
-    final right = _position.dx.clamp(8.0, screen.width - width - 8.0);
-    final bottom = _position.dy.clamp(16.0, screen.height - height - 40.0);
+    final maxRight = (screen.width - width - 8.0).clamp(8.0, double.infinity);
+    final maxBottom =
+        (screen.height - height - 40.0).clamp(16.0, double.infinity);
+
+    final right = _position.dx.clamp(8.0, maxRight);
+    final bottom = _position.dy.clamp(16.0, maxBottom);
     final accent = Theme.of(context).colorScheme.primary;
 
     return Positioned(
@@ -164,10 +169,8 @@ class _FloatingMiniPlayerWidgetState extends State<_FloatingMiniPlayerWidget> {
         onPanUpdate: (details) {
           setState(() {
             _position = Offset(
-              (_position.dx - details.delta.dx)
-                  .clamp(8.0, screen.width - width - 8.0),
-              (_position.dy - details.delta.dy)
-                  .clamp(16.0, screen.height - height - 40.0),
+              (right - details.delta.dx).clamp(8.0, maxRight),
+              (bottom - details.delta.dy).clamp(16.0, maxBottom),
             );
           });
           widget.onPositionChanged(_position);
@@ -194,10 +197,10 @@ class _FloatingMiniPlayerWidgetState extends State<_FloatingMiniPlayerWidget> {
                 IgnorePointer(
                   child: Video(
                     controller: session.controller,
+                    fit: BoxFit.contain,
                     controls: NoVideoControls,
                   ),
                 ),
-                // barra superior con titulo y boton cerrar
                 Positioned(
                   top: 0,
                   left: 0,
@@ -246,7 +249,6 @@ class _FloatingMiniPlayerWidgetState extends State<_FloatingMiniPlayerWidget> {
                     ),
                   ),
                 ),
-                // controles centrales de pausa y expandir
                 Center(
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -288,7 +290,6 @@ class _FloatingMiniPlayerWidgetState extends State<_FloatingMiniPlayerWidget> {
                     ],
                   ),
                 ),
-                // barra inferior de progreso
                 Positioned(
                   left: 0,
                   right: 0,

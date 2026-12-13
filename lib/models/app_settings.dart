@@ -16,6 +16,7 @@ class AppSettings {
   final bool enableHaptics;
   final int torrCacheSizeMb;
   final int torrPreloadPercent;
+  final bool torrUseDiskCache;
 
   const AppSettings({
     this.themeId = 'amoled',
@@ -33,6 +34,7 @@ class AppSettings {
     this.enableHaptics = true,
     this.torrCacheSizeMb = 128,
     this.torrPreloadPercent = 40,
+    this.torrUseDiskCache = true,
   });
 
   Color get accentColor => Color(accentColorValue);
@@ -56,6 +58,7 @@ class AppSettings {
     bool? enableHaptics,
     int? torrCacheSizeMb,
     int? torrPreloadPercent,
+    bool? torrUseDiskCache,
   }) {
     return AppSettings(
       themeId: themeId ?? this.themeId,
@@ -76,6 +79,7 @@ class AppSettings {
       enableHaptics: enableHaptics ?? this.enableHaptics,
       torrCacheSizeMb: torrCacheSizeMb ?? this.torrCacheSizeMb,
       torrPreloadPercent: torrPreloadPercent ?? this.torrPreloadPercent,
+      torrUseDiskCache: torrUseDiskCache ?? this.torrUseDiskCache,
     );
   }
 
@@ -96,6 +100,7 @@ class AppSettings {
       'enableHaptics': enableHaptics,
       'torrCacheSizeMb': torrCacheSizeMb,
       'torrPreloadPercent': torrPreloadPercent,
+      'torrUseDiskCache': torrUseDiskCache,
     };
   }
 
@@ -124,6 +129,7 @@ class AppSettings {
       torrCacheSizeMb: (json['torrCacheSizeMb'] as num?)?.toInt() ?? 128,
       torrPreloadPercent:
           (json['torrPreloadPercent'] as num?)?.toInt() ?? 40,
+      torrUseDiskCache: json['torrUseDiskCache'] as bool? ?? true,
     );
   }
 }
