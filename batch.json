@@ -49,10 +49,22 @@
       "source_url": "https://comet.elfhosted.com/manifest.json"
     },
     {
+      "addon_key": "knightcrawler.elfhosted.com",
+      "name": "KnightCrawler",
+      "addon_type": "stremio",
+      "source_url": "https://knightcrawler.elfhosted.com/manifest.json"
+    },
+    {
       "addon_key": "torrentsdb.com",
       "name": "TorrentsDB",
       "addon_type": "stremio",
       "source_url": "https://torrentsdb.com/manifest.json"
+    },
+    {
+      "addon_key": "thepiratebay-plus",
+      "name": "ThePirateBay+",
+      "addon_type": "stremio",
+      "source_url": "https://thepiratebay-plus.strem.fun/manifest.json"
     },
     {
       "addon_key": "nuviostreams.hayd.uk",
