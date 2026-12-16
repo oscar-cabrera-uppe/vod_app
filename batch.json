@@ -49,12 +49,6 @@
       "source_url": "https://comet.elfhosted.com/manifest.json"
     },
     {
-      "addon_key": "knightcrawler_elfhosted",
-      "name": "KnightCrawler",
-      "addon_type": "stremio",
-      "source_url": "https://knightcrawler.elfhosted.com/manifest.json"
-    },
-    {
       "addon_key": "torrentsdb_stremio",
       "name": "TorrentsDB",
       "addon_type": "stremio",
